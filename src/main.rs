@@ -232,7 +232,6 @@ fn write_image(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut radar = RadarFile {
         name: args.radar,
-        scan_mode: silv::ScanMode::PPI,
         sweeps: Vec::new(),
         params: HashMap::from([("REF".into(), param.clone())]),
     };
