@@ -49,6 +49,81 @@ fn get_simple_colormap(data: Vec<f32>) -> (Vec<Lab>, Vec<u8>) {
     (colors, indices)
 }
 
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let c = v * s;
+    let hp = (h / 60.0) % 6.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
+}
+
+/// A built-in 254-colour palette that is identical on every run, so the
+/// palette only has to be loaded into GR2Analyst once.
+fn fixed_palette() -> Vec<Lab> {
+    let mut colors: Vec<Lab> = Vec::new();
+
+    // 14 greys, black to white
+    for i in 0..14 {
+        let g = i as f32 / 13.0;
+        colors.push(Srgb::new(g, g, g).into_color());
+    }
+
+    // 30 hues x 8 shades (pale -> vivid -> dark)
+    let shades = [
+        (0.30, 1.00), (0.60, 1.00), (1.00, 1.00), (1.00, 0.82),
+        (1.00, 0.64), (1.00, 0.46), (1.00, 0.30), (0.60, 0.40),
+    ];
+    for hi in 0..30 {
+        let h = hi as f32 * 12.0;
+        for (s, v) in shades {
+            let [r, g, b] = hsv_to_rgb(h, s, v);
+            colors.push(Srgb::new(r, g, b).into_color());
+        }
+    }
+
+    colors
+}
+
+fn get_fixed_colormap(data: Vec<f32>) -> (Vec<Lab>, Vec<u8>) {
+    let palette = fixed_palette();
+    let mut cache: HashMap<[u8; 3], u8> = HashMap::new();
+    let mut indices = Vec::with_capacity(data.len() / 3);
+
+    for c in data.chunks(3) {
+        let key = [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+
+        let idx = *cache.entry(key).or_insert_with(|| {
+            let lab: Lab = Srgb::new(key[0] as f32 / 255.0, key[1] as f32 / 255.0, key[2] as f32 / 255.0).into_color();
+            let mut best = 0usize;
+            let mut best_d = f32::INFINITY;
+            for (i, p) in palette.iter().enumerate() {
+                let d = (p.l - lab.l).powi(2) + (p.a - lab.a).powi(2) + (p.b - lab.b).powi(2);
+                if d < best_d {
+                    best_d = d;
+                    best = i;
+                }
+            }
+            best as u8
+        });
+
+        indices.push(idx);
+    }
+
+    (palette, indices)
+}
+
 fn clamp(x: f32) -> f32 {
     match x {
         x if x <= 0.0 => 0.0001,
@@ -208,18 +283,22 @@ fn write_image(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let data: Vec<_> = colors.values().cloned().flatten().collect();
 
-    let (cmap, inds) = if let Some(k) = args.kmeans {
-        // get_kmeans_colormap_gpu(data.clone(), k, (args.rays, args.gates));
-        // get_kmeans_colormap_o(data, k.try_into().expect("Too many clusters"))
+    let (cmap, inds) = if args.fixed {
+        get_fixed_colormap(data)
+    } else if let Some(k) = args.kmeans {
         get_kmeans_colormap(data, k)
     } else {
         get_simple_colormap(data.clone())
     };
 
-    let inds = match args.smoothing {
-        Smoothing::Normal => write_colormap(cmap, inds),
-        Smoothing::Annealing => anneal::write_annealing_colormap(cmap, inds),
-        Smoothing::TSP => tsp::write_tsp_colormap(cmap, inds)
+    let inds = if args.fixed {
+        write_colormap(cmap, inds)
+    } else {
+        match args.smoothing {
+            Smoothing::Normal => write_colormap(cmap, inds),
+            Smoothing::Annealing => anneal::write_annealing_colormap(cmap, inds),
+            Smoothing::TSP => tsp::write_tsp_colormap(cmap, inds)
+        }
     };
 
     let colors = colors.keys().zip(inds).collect::<HashMap<_,_>>();
@@ -232,6 +311,7 @@ fn write_image(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut radar = RadarFile {
         name: args.radar,
+        scan_mode: silv::ScanMode::PPI,
         sweeps: Vec::new(),
         params: HashMap::from([("REF".into(), param.clone())]),
     };
@@ -275,6 +355,7 @@ fn write_image(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 struct Args {
+    fixed: bool,
     image: PathBuf,
     x: f32,
     y: f32,
@@ -349,6 +430,10 @@ fn parse_args() {
                 .long("radar")
                 .help("Choose a radar to use")
                 .default_value("KCYS"),
+            Arg::new("fixed")
+                .long("fixed")
+                .action(ArgAction::SetTrue)
+                .help("Use the built-in fixed 254-colour palette (same palette every run; ignores kmeans/smoothing)"),
             Arg::new("files")
                 .required(true)
         ]).get_matches();
@@ -383,6 +468,7 @@ fn parse_args() {
         radius,
         fit,
         kmeans,
+        fixed: m.get_flag("fixed"),
         antialias: m.get_flag("antialias"),
         smoothing,
         radar
