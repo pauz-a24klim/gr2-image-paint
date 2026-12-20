@@ -8,6 +8,7 @@ edition = "2021"
 [dependencies]
 clap = "4"
 hdf5-sys = { version = "0.8", features = ["static", "zlib"] }
+netcdf-sys = { version = "0.5", features = ["static"] }
 eframe = "0.27"
 rfd = "0.14"
 geo = "0.27"
