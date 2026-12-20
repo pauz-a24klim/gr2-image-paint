@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use image::{Rgba, RgbaImage};
 
-use super::{Args, Fit, Smoothing};
+use super::Fit;
 
 const MAX_UNDO: usize = 15;
 
@@ -248,24 +248,37 @@ impl PaintApp {
             self.status = format!("Could not create output folder: {e}");
             return;
         }
-
-        let args = Args {
-            image: tmp,
-            x: self.pos_x,
-            y: self.pos_y,
-            rays: self.rays,
-            gates: self.gates,
-            radius: self.radius_km,
-            fit: self.fit(),
-            kmeans: if self.use_kmeans { Some(self.kmeans_k as usize) } else { None },
-            antialias: self.antialias,
-            smoothing: match self.smooth_idx {
-                0 => Smoothing::Normal,
-                1 => Smoothing::Annealing,
-                _ => Smoothing::TSP,
-            },
-            radar: self.radar.trim().to_uppercase(),
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.status = format!("Could not locate the program itself: {e}");
+                return;
+            }
         };
+
+        // The conversion runs as a separate copy of this program in command-line
+        // mode, so a crash in the converter can never take the paint window down
+        // and every export starts from a completely clean state.
+        let fit = match self.fit_idx {
+            0 => "max".to_string(),
+            1 => "min".to_string(),
+            _ => format!("{}", self.fit_px),
+        };
+        let mut cli: Vec<String> = vec![
+            "--pos".into(), self.pos_x.to_string(), self.pos_y.to_string(),
+            "--res".into(), self.rays.to_string(), self.gates.to_string(),
+            "--fit".into(), fit,
+            "--radius".into(), self.radius_km.to_string(),
+            "--smooth".into(), self.smooth_idx.to_string(),
+            "--radar".into(), self.radar.trim().to_uppercase(),
+        ];
+        if self.use_kmeans {
+            cli.push(format!("--kmeans={}", self.kmeans_k));
+        }
+        if self.antialias {
+            cli.push("--aa".into());
+        }
+        cli.push(tmp.to_string_lossy().to_string());
 
         let out = self.out_dir.clone();
         let (tx, rx) = mpsc::channel();
@@ -273,9 +286,7 @@ impl PaintApp {
         self.status = "Exporting... (this can take a while with TSP / antialiasing)".into();
 
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_export(args, out)))
-                .unwrap_or_else(|_| Err("The converter crashed (see console output).".to_string()));
-            let _ = tx.send(result);
+            let _ = tx.send(run_export(exe, cli, out));
         });
     }
 }
@@ -290,12 +301,41 @@ fn list_dir(dir: &PathBuf) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn run_export(args: Args, out: PathBuf) -> Result<Vec<String>, String> {
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn run_export(exe: PathBuf, cli: Vec<String>, out: PathBuf) -> Result<Vec<String>, String> {
+    // Remove leftovers from an earlier crashed run
+    for f in ["problem.out", "problem.tsp", "problem.par"] {
+        let _ = std::fs::remove_file(out.join(f));
+    }
     let before = list_dir(&out);
 
-    // gr2-image writes its output files into the current directory.
-    std::env::set_current_dir(&out).map_err(|e| e.to_string())?;
-    super::write_image(args).map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&cli).current_dir(&out);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let output = cmd.output().map_err(|e| format!("Could not start the converter: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+    if !output.status.success() {
+        return Err(format!(
+            "The converter stopped unexpectedly ({}).\n{}\n{}",
+            output.status,
+            tail(&stderr, 8),
+            tail(&stdout, 4)
+        ));
+    }
+    if stdout.contains("occured while reading") {
+        return Err(tail(&stdout, 4));
+    }
 
     let mut created: Vec<String> = list_dir(&out)
         .into_iter()
