@@ -35,6 +35,7 @@ enum Tool {
     Eraser,
     Line,
     Fill,
+    Gradient,
 }
 
 pub fn run() {
@@ -62,6 +63,9 @@ struct PaintApp {
 
     tool: Tool,
     rgb: [u8; 3],
+    rgb2: [u8; 3],
+    radial: bool,
+    tolerance: u32,
     brush: f32,
 
     was_down: bool,
@@ -80,6 +84,8 @@ struct PaintApp {
     pos_y: f32,
     fit_idx: usize,
     fit_px: f32,
+    fixed_palette: bool,
+    last_fixed: bool,
     use_kmeans: bool,
     kmeans_k: u32,
     antialias: bool,
@@ -101,6 +107,9 @@ impl PaintApp {
 
             tool: Tool::Brush,
             rgb: [0, 227, 0],
+            rgb2: [255, 0, 0],
+            radial: false,
+            tolerance: 0,
             brush: 20.0,
 
             was_down: false,
@@ -118,8 +127,10 @@ impl PaintApp {
             pos_y: 0.5,
             fit_idx: 0,
             fit_px: 500.0,
+            fixed_palette: true,
+            last_fixed: true,
             use_kmeans: true,
-            kmeans_k: 40,
+            kmeans_k: 128,
             antialias: false,
             smooth_idx: 2,
             out_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -193,23 +204,27 @@ impl PaintApp {
         }
     }
 
-    fn flood_fill(&mut self, x: u32, y: u32, color: Rgba<u8>) {
+    /// All pixels connected to (x, y) whose colour is within `tolerance` of the clicked pixel.
+    fn region(&self, x: u32, y: u32) -> Vec<(u32, u32)> {
         let (w, h) = (self.canvas.width(), self.canvas.height());
+        let mut out = Vec::new();
         if x >= w || y >= h {
-            return;
+            return out;
         }
 
         let target = *self.canvas.get_pixel(x, y);
-        if target == color {
-            return;
-        }
+        let tol = self.tolerance as i32;
+        let close = |p: &Rgba<u8>| (0..4).all(|i| (p[i] as i32 - target[i] as i32).abs() <= tol);
 
+        let mut seen = vec![false; (w * h) as usize];
         let mut stack = vec![(x, y)];
         while let Some((px, py)) = stack.pop() {
-            if *self.canvas.get_pixel(px, py) != target {
+            let i = (py * w + px) as usize;
+            if seen[i] || !close(self.canvas.get_pixel(px, py)) {
                 continue;
             }
-            self.canvas.put_pixel(px, py, color);
+            seen[i] = true;
+            out.push((px, py));
 
             if px > 0 {
                 stack.push((px - 1, py));
@@ -224,6 +239,42 @@ impl PaintApp {
                 stack.push((px, py + 1));
             }
         }
+        out
+    }
+
+    fn flood_fill(&mut self, x: u32, y: u32, color: Rgba<u8>) {
+        for (px, py) in self.region(x, y) {
+            self.canvas.put_pixel(px, py, color);
+        }
+        self.dirty = true;
+    }
+
+    /// Fill the region under `start` with a gradient from the primary colour
+    /// (at `start`) to the secondary colour (at `end`).
+    fn gradient_fill(&mut self, start: (f32, f32), end: (f32, f32)) {
+        if start.0 < 0.0 || start.1 < 0.0 {
+            return;
+        }
+        let region = self.region(start.0 as u32, start.1 as u32);
+
+        let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+        let len2 = dx * dx + dy * dy;
+        let len = len2.sqrt();
+        let (c1, c2) = (self.rgb, self.rgb2);
+
+        for (px, py) in region {
+            let (fx, fy) = (px as f32 + 0.5 - start.0, py as f32 + 0.5 - start.1);
+            let t = if len < 1.0 {
+                0.0
+            } else if self.radial {
+                (fx.hypot(fy) / len).clamp(0.0, 1.0)
+            } else {
+                ((fx * dx + fy * dy) / len2).clamp(0.0, 1.0)
+            };
+
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            self.canvas.put_pixel(px, py, Rgba([mix(c1[0], c2[0]), mix(c1[1], c2[1]), mix(c1[2], c2[2]), 255]));
+        }
         self.dirty = true;
     }
 
@@ -236,6 +287,11 @@ impl PaintApp {
 
     fn export(&mut self) {
         if self.rx.is_some() {
+            return;
+        }
+
+        if !self.canvas.pixels().any(|p| p[3] >= 128) {
+            self.status = "The canvas is empty. Paint something first.".into();
             return;
         }
 
@@ -269,12 +325,15 @@ impl PaintApp {
             "--res".into(), self.rays.to_string(), self.gates.to_string(),
             "--fit".into(), fit,
             "--radius".into(), self.radius_km.to_string(),
-            "--smooth".into(), self.smooth_idx.to_string(),
+            "--smooth".into(), if self.fixed_palette { "0".to_string() } else { self.smooth_idx.to_string() },
             "--radar".into(), self.radar.trim().to_uppercase(),
         ];
-        if self.use_kmeans {
+        if self.fixed_palette {
+            cli.push("--fixed".into());
+        } else if self.use_kmeans {
             cli.push(format!("--kmeans={}", self.kmeans_k));
         }
+        self.last_fixed = self.fixed_palette;
         if self.antialias {
             cli.push("--aa".into());
         }
@@ -352,10 +411,16 @@ impl eframe::App for PaintApp {
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(Ok(files)) => {
+                    let note = if self.last_fixed {
+                        "The palette is the same every export: load colormap.pal once, then just open each new NEXRAD file."
+                    } else {
+                        "This export made a NEW palette. Reload colormap.pal in GR2Analyst before opening the NEXRAD file, or colors will be wrong."
+                    };
                     self.status = format!(
-                        "Done! Files written to {}:\n{}\n\nIn GR2Analyst: load colormap.pal as the Base Reflectivity palette, then open the NEXRAD file.",
+                        "Done! Files written to {}:\n{}\n\n{}",
                         self.out_dir.display(),
-                        files.join(", ")
+                        files.join(", "),
+                        note
                     );
                     self.rx = None;
                 }
@@ -395,19 +460,36 @@ impl PaintApp {
             ui.selectable_value(&mut self.tool, Tool::Eraser, "Eraser");
             ui.selectable_value(&mut self.tool, Tool::Line, "Line");
             ui.selectable_value(&mut self.tool, Tool::Fill, "Fill");
+            ui.selectable_value(&mut self.tool, Tool::Gradient, "Gradient");
         });
+        if self.tool == Tool::Gradient {
+            ui.label("Drag inside an area: primary color at the start, secondary at the end.");
+            ui.checkbox(&mut self.radial, "Radial (start = center, drag distance = radius)");
+        }
+        if matches!(self.tool, Tool::Fill | Tool::Gradient) {
+            ui.add(egui::Slider::new(&mut self.tolerance, 0..=255).text("Area tolerance"));
+        }
         ui.add(egui::Slider::new(&mut self.brush, 1.0..=200.0).text("Size (px)"));
 
         ui.horizontal(|ui| {
-            ui.label("Color");
+            ui.label("Primary");
             ui.color_edit_button_srgb(&mut self.rgb);
+            ui.label("Secondary");
+            ui.color_edit_button_srgb(&mut self.rgb2);
+            if ui.button("Swap").clicked() {
+                std::mem::swap(&mut self.rgb, &mut self.rgb2);
+            }
         });
+        ui.label("Swatches: click = primary, right-click = secondary");
         ui.horizontal_wrapped(|ui| {
             for (name, c) in SWATCHES {
                 let b = egui::Button::new("")
                     .fill(Color32::from_rgb(c[0], c[1], c[2]))
                     .min_size(Vec2::splat(22.0));
-                if ui.add(b).on_hover_text(name).clicked() {
+                let resp = ui.add(b).on_hover_text(name);
+                if resp.secondary_clicked() {
+                    self.rgb2 = c;
+                } else if resp.clicked() {
                     self.rgb = c;
                     if self.tool == Tool::Eraser {
                         self.tool = Tool::Brush;
@@ -505,20 +587,29 @@ impl PaintApp {
         }
         ui.checkbox(&mut self.show_overlay, "Show radar coverage on canvas");
 
-        ui.checkbox(&mut self.use_kmeans, "Fit colormap with k-means");
-        if self.use_kmeans {
-            ui.add(egui::Slider::new(&mut self.kmeans_k, 1..=254).text("Colors"));
+        ui.checkbox(&mut self.fixed_palette, "Fixed palette (recommended: load colormap.pal once)");
+        if self.fixed_palette {
+            ui.label("254 built-in colors, identical every export. Gradients are matched to the nearest palette color.");
         } else {
-            ui.label("Using fixed 216-color RGB colormap.");
+            ui.label("Adaptive: best color match, but a different palette every export. Reload it each time!");
+            ui.checkbox(&mut self.use_kmeans, "Fit colormap with k-means");
+            if self.use_kmeans {
+                ui.add(egui::Slider::new(&mut self.kmeans_k, 1..=254).text("Colors"));
+                ui.label("Use 200+ colors for smooth gradients.");
+            } else {
+                ui.label("Using fixed 216-color RGB colormap.");
+            }
         }
         ui.checkbox(&mut self.antialias, "Antialias (slow)");
-        egui::ComboBox::from_label("Smoothing")
-            .selected_text(["None", "Simulated annealing", "TSP (recommended)"][self.smooth_idx])
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.smooth_idx, 0, "None");
-                ui.selectable_value(&mut self.smooth_idx, 1, "Simulated annealing");
-                ui.selectable_value(&mut self.smooth_idx, 2, "TSP (recommended)");
-            });
+        if !self.fixed_palette {
+            egui::ComboBox::from_label("Smoothing")
+                .selected_text(["None", "Simulated annealing", "TSP (recommended)"][self.smooth_idx])
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.smooth_idx, 0, "None");
+                    ui.selectable_value(&mut self.smooth_idx, 1, "Simulated annealing");
+                    ui.selectable_value(&mut self.smooth_idx, 2, "TSP (recommended)");
+                });
+        }
 
         ui.horizontal(|ui| {
             if ui.button("Output folder...").clicked() {
@@ -606,7 +697,7 @@ impl PaintApp {
                             self.stamp(p.0, p.1, color);
                             self.last = Some(p);
                         }
-                        Tool::Line => self.line_start = Some(p),
+                        Tool::Line | Tool::Gradient => self.line_start = Some(p),
                         Tool::Fill => {
                             if p.0 >= 0.0 && p.1 >= 0.0 {
                                 self.flood_fill(p.0 as u32, p.1 as u32, color);
@@ -618,6 +709,19 @@ impl PaintApp {
                         self.stroke(l, p, color);
                     }
                     self.last = Some(p);
+                }
+
+                // Gradient preview
+                if self.tool == Tool::Gradient {
+                    if let Some(s) = self.line_start {
+                        let a = rect.min + Vec2::new(s.0, s.1) * scale;
+                        let b = rect.min + Vec2::new(p.0, p.1) * scale;
+                        let st = Stroke::new(2.0, Color32::WHITE);
+                        painter.line_segment([a, b], st);
+                        if self.radial {
+                            painter.circle_stroke(a, (b - a).length(), st);
+                        }
+                    }
                 }
 
                 // Line preview
@@ -638,6 +742,11 @@ impl PaintApp {
                 if let (Some(s), Some(e)) = (self.line_start, pos) {
                     let color = self.paint_color();
                     self.stroke(s, e, color);
+                }
+            }
+            if self.was_down && self.tool == Tool::Gradient {
+                if let (Some(s), Some(e)) = (self.line_start, pos) {
+                    self.gradient_fill(s, e);
                 }
             }
             self.line_start = None;
